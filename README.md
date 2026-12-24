@@ -201,3 +201,7 @@ scripts           bench.sh, pgo.sh, compare.py, breakdown.py
 configs           example configs
 docs              design and benchmarks
 ```
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).
