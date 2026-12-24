@@ -1,0 +1,23 @@
+[package]
+name = "bench"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+head = ["solana-rpc-router/head"]
+
+[dependencies]
+solana-rpc-router = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util"] }
+hyper = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy"] }
+http-body-util = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+flate2 = { workspace = true }
+zstd = { workspace = true }
+
+[[bench]]
+name = "micro"
+harness = false

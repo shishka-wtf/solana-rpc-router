@@ -1,0 +1,6 @@
+listen: 0.0.0.0:8899
+backends:
+  agave: 127.0.0.1:8898
+  cloudbreak: 127.0.0.1:8080
+  superbank: 127.0.0.1:8081
+fallback: agave

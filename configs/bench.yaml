@@ -1,0 +1,7 @@
+listen: 127.0.0.1:8899
+workers: 1
+backends:
+  agave: 127.0.0.1:9101
+  cloudbreak: 127.0.0.1:9102
+  superbank: 127.0.0.1:9103
+fallback: agave

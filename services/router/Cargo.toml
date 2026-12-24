@@ -1,0 +1,40 @@
+[package]
+name = "solana-rpc-router"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+head = [
+    "dep:yellowstone-grpc-client",
+    "dep:yellowstone-grpc-proto",
+    "dep:solana-transaction-status",
+    "dep:solana-storage-proto",
+    "dep:solana-signature",
+    "dep:prost",
+    "dep:serde_json",
+    "tokio/rt-multi-thread",
+]
+
+[dependencies]
+logger-base = { workspace = true }
+tokio = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+socket2 = { workspace = true }
+core_affinity = { workspace = true }
+serde = { workspace = true }
+serde_norway = { workspace = true }
+valuable = { workspace = true }
+anyhow = { workspace = true }
+memchr = { workspace = true }
+flate2 = { workspace = true }
+zstd = { workspace = true }
+crc32fast = { workspace = true }
+yellowstone-grpc-client = { workspace = true, optional = true }
+yellowstone-grpc-proto = { workspace = true, optional = true }
+solana-transaction-status = { workspace = true, optional = true }
+solana-storage-proto = { workspace = true, optional = true }
+solana-signature = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
