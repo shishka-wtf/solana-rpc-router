@@ -172,6 +172,7 @@ The first cache line of a record holds what a choice reads and what an answer wr
 
 The estimate says how fast a node is. The requests in flight say how busy this worker already keeps it. The table shows that neither is enough alone.
 It compares seven rules on three mock nodes with one worker and 64 connections: requests per second, and the 99th percentile of the latency.
+The router has only the last rule. The other six ran in a throwaway patch of `pool.rs` that is not in the repository.
 
 | Rule | `equal`: requests/s | p99 | `unequal`: requests/s | p99 | `far`: requests/s | p99.9 | sent to the far node |
 |---|---|---|---|---|---|---|---|

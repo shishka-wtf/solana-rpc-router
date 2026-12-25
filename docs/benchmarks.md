@@ -55,7 +55,7 @@ Scenarios of `load`:
 | `transaction` | Head cache: `getTransaction` for about 500 signatures from those slots. |
 | `pool` | 99 `getAccountInfo` calls and one `getProgramAccounts` call, all for Cloudbreak. It runs only when it is asked for by name. |
 
-Behaviour that needs time or a broken peer was checked once with a throwaway script that is not in the repository: 504 after 60 seconds without an answer, 408 for a body that never ends, the close of an idle connection, 502 for a dead backend, a backend that closes its connection after every answer, 413 at 1 MiB plus one byte, a client that leaves in the middle of a plain or a compressed answer, and a stop on `SIGTERM` with a request in flight. All 26 checks passed.
+Behaviour that needs time or a broken peer was checked with a throwaway script that is not in the repository, on this revision and on the one before: 504 after 60 seconds without an answer, 408 for a body that never ends, the close of an idle connection, 502 for a dead backend, a backend that closes its connection after every answer, 413 at 1 MiB plus one byte, a client that leaves in the middle of a plain or a compressed answer, and a stop on `SIGTERM` with a request in flight. All 26 checks passed.
 
 ## Proxying
 
