@@ -1,3 +1,4 @@
+use hyper::StatusCode;
 use std::time::Duration;
 
 pub const CACHE_LINE: usize = 64;
@@ -19,10 +20,43 @@ pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 pub const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
+pub const LATENCY_WINDOW: Duration = Duration::from_secs(1);
+pub const LATENCY_STEP: Duration = Duration::from_millis(1);
+pub const NODE_RETEST: Duration = Duration::from_secs(10);
+pub const SEND_ATTEMPTS: usize = 3;
+
+pub const LATENCY_BUCKETS: usize = 28;
+pub const BUCKETS_PER_LINE: usize = CACHE_LINE / size_of::<u64>() - 1;
+pub const NANOS_PER_MICRO: u64 = 1_000;
+pub const MICROS_PER_SECOND: f64 = 1e6;
+pub const NANOS_PER_SECOND: u64 = 1_000_000_000;
+pub const KILOBYTE: u64 = 1 << 10;
+pub const REJECTIONS: [StatusCode; 7] = [
+    StatusCode::BAD_REQUEST,
+    StatusCode::METHOD_NOT_ALLOWED,
+    StatusCode::REQUEST_TIMEOUT,
+    StatusCode::PAYLOAD_TOO_LARGE,
+    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    StatusCode::BAD_GATEWAY,
+    StatusCode::GATEWAY_TIMEOUT,
+];
+pub const OTHER_METHOD: &str = "other";
+pub const BATCH_METHOD: &str = "batch";
+pub const TASKS: &str = "/proc/self/task";
+pub const TASK_NAME: &str = "comm";
+pub const TASK_SCHEDULE: &str = "schedstat";
+pub const STATUS: &str = "/proc/self/status";
+pub const RESIDENT_KEY: &str = "VmRSS:";
+pub const DESCRIPTORS: &str = "/proc/self/fd";
+pub const LIMITS: &str = "/proc/self/limits";
+pub const OPEN_FILES_KEY: &str = "Max open files";
+
 pub const METHOD_KEY: &[u8] = b"method";
 pub const ID_KEY: &[u8] = b"id";
 pub const HEALTH_PATH: &str = "/health";
+pub const METRICS_PATH: &str = "/metrics";
 pub const JSON: &str = "application/json";
+pub const METRICS_TEXT: &str = "text/plain; version=0.0.4";
 
 pub const GZIP: &str = "gzip";
 pub const ZSTD: &str = "zstd";

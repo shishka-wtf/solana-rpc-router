@@ -27,9 +27,16 @@ pub struct HeadConfig {
 
 #[derive(Deserialize)]
 pub struct Backends {
-    pub agave: String,
-    pub cloudbreak: String,
-    pub superbank: String,
+    pub agave: Nodes,
+    pub cloudbreak: Nodes,
+    pub superbank: Nodes,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Nodes {
+    One(String),
+    Many(Vec<String>),
 }
 
 impl Config {
@@ -42,11 +49,15 @@ impl Config {
 }
 
 impl Backends {
-    pub fn address(&self, backend: Backend) -> &str {
-        match backend {
+    pub fn addresses(&self, backend: Backend) -> &[String] {
+        let nodes = match backend {
             Backend::Agave => &self.agave,
             Backend::Cloudbreak => &self.cloudbreak,
             Backend::Superbank => &self.superbank,
+        };
+        match nodes {
+            Nodes::One(address) => std::slice::from_ref(address),
+            Nodes::Many(addresses) => addresses,
         }
     }
 }

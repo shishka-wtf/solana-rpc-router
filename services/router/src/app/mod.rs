@@ -5,6 +5,8 @@ pub mod constants;
 #[cfg(feature = "head")]
 pub mod head;
 pub mod methods;
+pub mod metrics;
+pub mod pool;
 pub mod proxy;
 pub mod scan;
 pub mod stats;
@@ -24,7 +26,7 @@ use table::Table;
 use tokio::signal::ctrl_c;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch::channel;
-use types::{Hook, Route};
+use types::{Backend, Hook, Route};
 use valuable::Valuable;
 use worker::{Worker, listen, run};
 
@@ -49,18 +51,26 @@ impl App {
         let fallback = Route {
             backend: config.fallback,
             hook: Hook::None,
+            label: 0,
         };
         ensure!(
             cfg!(feature = "head") || config.head.is_none(),
             "head section needs a build with the head feature"
         );
+        for backend in Backend::ALL {
+            ensure!(
+                !config.backends.addresses(*backend).is_empty(),
+                "backend {} needs an address",
+                backend.name()
+            );
+        }
         let table = Box::leak(Box::new(Table::new(
             &routes(&config.routes, config.head.is_some()),
             fallback,
         )?));
         let stats = Box::leak(
             (0..workers)
-                .map(|_| Stats::default())
+                .map(|_| Stats::new(&config.backends, table.labels.len()))
                 .collect::<Box<[Stats]>>(),
         );
         let gauges = Box::leak(Box::new(Gauges::default()));

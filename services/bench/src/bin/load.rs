@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use bench::{
-    BLOCK_ID, BLOCK_METHOD, MEDIUM_ID, MEDIUM_METHOD, call, exchange, health, knob, request,
+    BLOCK_ID, BLOCK_METHOD, HEAVY_METHOD, MEDIUM_ID, MEDIUM_METHOD, PERCENT, call, exchange,
+    health, knob, request,
 };
 use http_body_util::BodyExt;
 use hyper::body::Bytes;
@@ -52,15 +53,16 @@ async fn main() -> Result<()> {
     let connections = knob("CONNECTIONS", 64)?;
     let seconds = Duration::from_secs(knob("SECONDS", 10)? as u64);
     let wanted = var("SCENARIO").ok();
+    let names = match &wanted {
+        Some(wanted) => vec![wanted.as_str()],
+        None => SCENARIOS.to_vec(),
+    };
     let encoding = var("ENCODING")
         .ok()
         .map(|encoding| HeaderValue::from_str(&encoding))
         .transpose()
         .context("encoding header")?;
-    for name in SCENARIOS {
-        if wanted.as_deref().is_some_and(|wanted| wanted != *name) {
-            continue;
-        }
+    for name in names {
         let payloads: Arc<[Bytes]> = payloads(name, &target)
             .await?
             .into_iter()
@@ -103,7 +105,18 @@ async fn payloads(name: &str, target: &str) -> Result<Vec<String>> {
         "large" => vec![call(BLOCK_ID, BLOCK_METHOD, "[1]")],
         "batch" => vec![format!("[{}]", mix()[..8].join(","))],
         "block" => head(target).await?.0,
-        _ => head(target).await?.1,
+        "transaction" => head(target).await?.1,
+        "pool" => (0..PERCENT)
+            .map(|turn| {
+                let method = if turn == 0 {
+                    HEAVY_METHOD
+                } else {
+                    "getAccountInfo"
+                };
+                call(1, method, ACCOUNT)
+            })
+            .collect(),
+        _ => Vec::new(),
     })
 }
 
@@ -261,7 +274,7 @@ fn report(name: &str, connections: usize, seconds: Duration, tally: Tally, cache
             .unwrap_or_default()
     };
     println!(
-        "{name:<11} connections={connections:<4} rps={:<8.0} p50={}us p99={}us p99.9={}us failures={} MiB/s={:.1} cached={cached} total={}",
+        "{name:<11} connections={connections:<4} rps={:<8.0} p50={}us p99={}us p99.9={}us failures={} MiB/s={:.1} cached={cached} total={} max={}us",
         tally.micros.len() as f64 / seconds.as_secs_f64(),
         quantile(0.50),
         quantile(0.99),
@@ -269,5 +282,6 @@ fn report(name: &str, connections: usize, seconds: Duration, tally: Tally, cache
         tally.failures,
         tally.bytes as f64 / seconds.as_secs_f64() / (1 << 20) as f64,
         tally.total,
+        tally.micros.last().copied().unwrap_or_default(),
     );
 }

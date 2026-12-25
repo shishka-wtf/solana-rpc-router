@@ -51,12 +51,12 @@ if [ -n "${HEAD:-}" ]; then
     sleep 5
 fi
 taskset -c "$LOAD_CPUS" "$BIN/load" | tee "$WORK/load"
-kill -TERM "$(pgrep -P "$WRAPPED" -x "${ROUTER:0:15}" || echo "$WRAPPED")"
+kill -TERM "$(pgrep -P "$WRAPPED" || echo "$WRAPPED")"
 wait "$WRAPPED" 2>/dev/null || true
 
 case $MODE in
     counters)
-        REQUESTS=$(sed -n 's/.*total=//p' "$WORK/load" | paste -sd+ | bc)
+        REQUESTS=$(sed -n 's/.*total=\([0-9]*\).*/\1/p' "$WORK/load" | paste -sd+ | bc)
         awk -F, -v requests="$REQUESTS" '
             $1 ~ /^[0-9]+$/ {
                 parts = split($3, part, /[\/:]/)

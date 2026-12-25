@@ -54,7 +54,7 @@ async fn serve(config: Config) -> Result<()> {
         fallback: config.fallback,
         urls: Backend::ALL
             .iter()
-            .map(|backend| format!("http://{}/", config.backends.address(*backend)))
+            .map(|backend| format!("http://{}/", config.backends.addresses(*backend)[0]))
             .collect(),
     });
     let listener = TcpListener::bind(config.listen).await.context("bind")?;

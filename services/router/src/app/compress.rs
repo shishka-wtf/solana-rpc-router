@@ -4,6 +4,8 @@ use crate::app::constants::{
     WEIGHT_PREFIX, ZSTD, ZSTD_BLOCK_HEADER_BYTES, ZSTD_BLOCK_SIZE_SHIFT, ZSTD_LEVEL, ZSTD_RAW_LAST,
     ZSTD_STORED_LEVEL,
 };
+use crate::app::stats::{Active, add, bump};
+use crate::app::worker::Worker;
 use crc32fast::Hasher;
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -50,8 +52,11 @@ pub struct Compressed<B> {
     state: State,
     rest: Bytes,
     spent: usize,
-    encoders: &'static Encoders,
+    worker: &'static Worker,
+    _active: Option<Active>,
 }
+
+type Failure = Box<dyn Error + Send + Sync>;
 
 enum State {
     Plain,
@@ -63,16 +68,18 @@ enum State {
 pub fn compress<B: Body>(
     mut reply: Response<B>,
     coding: Option<Coding>,
-    encoders: &'static Encoders,
+    worker: &'static Worker,
+    active: Option<Active>,
 ) -> Response<Compressed<B>> {
     let size = reply.body().size_hint();
     let skipped = reply.headers().contains_key(CONTENT_ENCODING)
         || size.upper().is_some_and(|size| size < COMPRESS_MIN_BYTES);
     let state = match coding
         .filter(|_| !skipped)
-        .map(|coding| (coding, State::start(coding, size.exact(), encoders)))
+        .map(|coding| (coding, State::start(coding, size.exact(), &worker.encoders)))
     {
         Some((coding, Ok(state))) => {
+            bump(&worker.own.packed[coding as usize]);
             let headers = reply.headers_mut();
             headers.remove(CONTENT_LENGTH);
             headers.insert(CONTENT_ENCODING, coding.value());
@@ -86,11 +93,14 @@ pub fn compress<B: Body>(
         state,
         rest: Bytes::new(),
         spent: 0,
-        encoders,
+        worker,
+        _active: active,
     })
 }
 
 impl Coding {
+    pub const ALL: [Coding; 2] = [Coding::Gzip, Coding::Zstd];
+
     pub fn name(self) -> &'static str {
         match self {
             Coding::Gzip => GZIP,
@@ -103,7 +113,7 @@ impl Coding {
     }
 
     pub fn named(name: &str) -> Option<Self> {
-        [Coding::Gzip, Coding::Zstd]
+        Self::ALL
             .into_iter()
             .find(|coding| name.trim().eq_ignore_ascii_case(coding.name()))
     }
@@ -265,19 +275,16 @@ fn keep<T>(idle: &RefCell<Vec<T>>, encoder: T) {
     }
 }
 
-impl<B> Body for Compressed<B>
+impl<B> Compressed<B>
 where
     B: Body<Data = Bytes> + Unpin,
-    B::Error: Into<Box<dyn Error + Send + Sync>>,
+    B::Error: Into<Failure>,
 {
-    type Data = Bytes;
-    type Error = Box<dyn Error + Send + Sync>;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
+    fn step(
+        &mut self,
         context: &mut Context<'_>,
-    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Self::Error>>> {
-        let this = self.get_mut();
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Failure>>> {
+        let this = self;
         loop {
             match this.state {
                 State::Plain => {
@@ -305,7 +312,7 @@ where
                         continue;
                     }
                     Some(Err(error)) => return Poll::Ready(Some(Err(error.into()))),
-                    None => replace(&mut this.state, State::Done).finish(this.encoders),
+                    None => replace(&mut this.state, State::Done).finish(&this.worker.encoders),
                 }
             } else {
                 let data = this.rest.split_to(this.rest.len().min(COMPRESS_STEP_BYTES));
@@ -318,6 +325,29 @@ where
                 Err(error) => return Poll::Ready(Some(Err(error.into()))),
             }
         }
+    }
+}
+
+impl<B> Body for Compressed<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: Into<Failure>,
+{
+    type Data = Bytes;
+    type Error = Failure;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Bytes>, Failure>>> {
+        let this = self.get_mut();
+        let step = this.step(context);
+        if let Poll::Ready(Some(Ok(frame))) = &step
+            && let Some(data) = frame.data_ref()
+        {
+            add(&this.worker.own.sent, data.len() as u64);
+        }
+        step
     }
 
     fn is_end_stream(&self) -> bool {

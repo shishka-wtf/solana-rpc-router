@@ -22,6 +22,8 @@ pub const MEDIUM_METHOD: &str = "getMultipleAccounts";
 pub const MEDIUM_ID: u64 = 2;
 pub const CASE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const HEALTH_PATH: &str = "/health";
+pub const METRICS_PATH: &str = "/metrics";
+pub const HEAVY_METHOD: &str = "getProgramAccounts";
 pub const DEFLATE: &str = "deflate";
 pub const PAD_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 pub const PAD_POOL: usize = 256;
@@ -127,10 +129,14 @@ pub async fn exchange(target: &str, request: Request<Full<Bytes>>) -> Result<Res
     .with_context(|| format!("no reply in time: {label}"))?
 }
 
+pub async fn get(target: &str, path: &str) -> Result<Response<Bytes>> {
+    let mut request = request(target, Method::GET, Bytes::new())?;
+    *request.uri_mut() = path.parse().context("get uri")?;
+    exchange(target, request).await
+}
+
 pub async fn health(target: &str) -> Result<Value> {
-    let mut health = request(target, Method::GET, Bytes::new())?;
-    *health.uri_mut() = HEALTH_PATH.parse().context("health uri")?;
-    let reply = exchange(target, health).await?;
+    let reply = get(target, HEALTH_PATH).await?;
     ensure!(
         reply.status() == StatusCode::OK,
         "health status {}",

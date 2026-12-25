@@ -1,10 +1,14 @@
 use crate::app::batch;
 use crate::app::compress::{Coding, Compressed, compress};
-use crate::app::constants::{BODY_TIMEOUT, HEALTH_PATH, HOP_BY_HOP, JSON, MAX_REQUEST_BYTES};
+use crate::app::constants::{
+    BODY_TIMEOUT, HEALTH_PATH, HOP_BY_HOP, JSON, MAX_REQUEST_BYTES, METRICS_PATH, METRICS_TEXT,
+};
 #[cfg(feature = "head")]
 use crate::app::head;
+use crate::app::metrics::page;
+use crate::app::pool::now;
 use crate::app::scan::{Envelope, envelope};
-use crate::app::stats::snapshot;
+use crate::app::stats::{Active, add, snapshot};
 use crate::app::types::Backend;
 use crate::app::upstream::Relay;
 use crate::app::worker::Worker;
@@ -31,24 +35,48 @@ pub async fn handle(
     request: Request<Incoming>,
 ) -> Result<Response<Compressed<Either<Relay, Pieces>>>, Infallible> {
     let coding = worker.coding(request.headers());
-    let reply = match answer(worker, request).await {
-        Ok(reply) => reply,
-        Err(status) => failure(status),
-    };
-    Ok(compress(reply, coding, &worker.encoders))
+    if request.method() != Method::POST {
+        let reply = conclude(worker, probe(worker, &request));
+        return Ok(compress(reply, coding, worker, None));
+    }
+    let active = Active::new(&worker.own.active);
+    let started = now();
+    let mut label = worker.table.fallback.label;
+    let reply = answer(worker, request, &mut label).await;
+    worker.own.methods[label as usize].record(now().saturating_sub(started));
+    Ok(compress(
+        conclude(worker, reply),
+        coding,
+        worker,
+        Some(active),
+    ))
 }
 
-async fn answer(worker: &'static Worker, request: Request<Incoming>) -> Result<Reply, StatusCode> {
-    if request.method() != Method::POST {
-        return probe(worker, &request);
-    }
+fn conclude(worker: &Worker, reply: Result<Reply, StatusCode>) -> Reply {
+    reply.unwrap_or_else(|status| {
+        worker.own.reject(status);
+        failure(status)
+    })
+}
+
+async fn answer(
+    worker: &'static Worker,
+    request: Request<Incoming>,
+    label: &mut u8,
+) -> Result<Reply, StatusCode> {
     let (mut parts, body) = request.into_parts();
-    let body = expand(&mut parts.headers, read(body).await?)?;
+    let body = read(body).await?;
+    add(&worker.own.received, body.len() as u64);
+    let body = expand(&mut parts.headers, body)?;
     let route = match envelope(&body) {
         Envelope::Call(method) => worker.table.lookup(method),
-        Envelope::Batch => return batch::answer(worker, parts, body).await,
+        Envelope::Batch => {
+            *label = worker.table.batch;
+            return batch::answer(worker, parts, body).await;
+        }
         Envelope::Other => worker.table.fallback,
     };
+    *label = route.label;
     #[cfg(feature = "head")]
     if let Some(reply) = head::answer(worker, route.hook, &parts.headers, &body).await {
         return Ok(reply);
@@ -64,7 +92,7 @@ pub async fn forward(
 ) -> Result<Reply, StatusCode> {
     strip(&mut parts.headers);
     parts.version = Version::HTTP_11;
-    let response = worker.upstreams[backend as usize]
+    let response = worker.pools[backend as usize]
         .send(Request::from_parts(parts, Full::new(body)))
         .await?;
     let (mut parts, body) = response.into_parts();
@@ -77,12 +105,16 @@ pub fn strip(headers: &mut HeaderMap) {
 }
 
 pub fn json(pieces: impl Into<VecDeque<Bytes>>) -> Reply {
+    typed(JSON, pieces)
+}
+
+fn typed(kind: &'static str, pieces: impl Into<VecDeque<Bytes>>) -> Reply {
     let mut reply = Response::new(Either::Right(Pieces {
         pieces: pieces.into(),
     }));
     reply
         .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(JSON));
+        .insert(CONTENT_TYPE, HeaderValue::from_static(kind));
     reply
 }
 
@@ -121,10 +153,15 @@ fn expand(headers: &mut HeaderMap, body: Bytes) -> Result<Bytes, StatusCode> {
 }
 
 fn probe(worker: &'static Worker, request: &Request<Incoming>) -> Result<Reply, StatusCode> {
-    if request.method() == Method::GET && request.uri().path() == HEALTH_PATH {
-        return Ok(json([Bytes::from(snapshot(worker.stats, worker.gauges))]));
+    match (request.method(), request.uri().path()) {
+        (&Method::GET, HEALTH_PATH) => Ok(json([Bytes::from(snapshot(
+            &worker.pools,
+            worker.stats,
+            worker.gauges,
+        ))])),
+        (&Method::GET, METRICS_PATH) => Ok(typed(METRICS_TEXT, [Bytes::from(page(worker))])),
+        _ => Err(StatusCode::METHOD_NOT_ALLOWED),
     }
-    Err(StatusCode::METHOD_NOT_ALLOWED)
 }
 
 fn failure(status: StatusCode) -> Reply {

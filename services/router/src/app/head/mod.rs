@@ -53,6 +53,7 @@ pub struct Head {
     pub index: Index,
     pub gauges: &'static Gauges,
     pub memo_limit: u64,
+    pub threads: usize,
     encodes: Semaphore,
     runtime: Runtime,
 }
@@ -68,6 +69,7 @@ impl Head {
             index: Index::new(config.slots * SIGNATURES_PER_SLOT),
             gauges,
             memo_limit: config.memo_megabytes * MEGABYTE,
+            threads: config.threads,
             encodes: Semaphore::new(config.threads),
             runtime: Builder::new_multi_thread()
                 .worker_threads(config.threads)
@@ -103,7 +105,15 @@ impl Head {
     }
 
     pub fn permit(&'static self) -> Option<SemaphorePermit<'static>> {
-        self.encodes.try_acquire().ok()
+        let permit = self.encodes.try_acquire().ok();
+        if permit.is_none() {
+            self.gauges.refusals.fetch_add(1, Ordering::Relaxed);
+        }
+        permit
+    }
+
+    pub fn busy(&self) -> usize {
+        self.threads - self.encodes.available_permits()
     }
 
     pub fn run<T: Send + 'static>(

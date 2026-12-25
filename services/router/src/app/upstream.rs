@@ -1,11 +1,12 @@
-use crate::app::constants::{CONNECT_TIMEOUT, FAILURE_LOG_INTERVAL, MAX_IDLE, RESPONSE_TIMEOUT};
-use crate::app::stats::{Counters, bump};
+use crate::app::constants::{CONNECT_TIMEOUT, FAILURE_LOG_INTERVAL, MAX_IDLE};
+use crate::app::pool::Node;
+use crate::app::stats::bump;
 use crate::logger::LoggerTitle;
 use anyhow::{Context as _, Error, Result};
 use http_body_util::Full;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::client::conn::http1::{SendRequest, handshake};
-use hyper::{Request, Response, StatusCode};
+use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use logger_base::warn;
 use std::cell::{Cell, RefCell};
@@ -18,10 +19,11 @@ use tokio::time::timeout;
 use valuable::Valuable;
 
 pub type Sender = SendRequest<Full<Bytes>>;
+pub type Outgoing = Request<Full<Bytes>>;
 
 pub struct Upstream {
     address: String,
-    counters: &'static Counters,
+    node: &'static Node,
     idle: RefCell<Vec<Sender>>,
     logged: Cell<Option<Instant>>,
 }
@@ -32,41 +34,32 @@ pub struct Relay {
 }
 
 impl Upstream {
-    pub fn new(address: String, counters: &'static Counters) -> Self {
+    pub fn new(address: String, node: &'static Node) -> Self {
         Self {
             address,
-            counters,
+            node,
             idle: RefCell::new(Vec::new()),
             logged: Cell::new(None),
         }
     }
 
-    pub async fn send(
-        &'static self,
-        request: Request<Full<Bytes>>,
-    ) -> Result<Response<Relay>, StatusCode> {
-        bump(&self.counters.requests);
-        match timeout(RESPONSE_TIMEOUT, self.exchange(request)).await {
-            Ok(Ok(response)) => Ok(response),
-            Ok(Err(error)) => {
-                bump(&self.counters.failures);
-                self.report(error);
-                Err(StatusCode::BAD_GATEWAY)
-            }
-            Err(_) => {
-                bump(&self.counters.timeouts);
-                Err(StatusCode::GATEWAY_TIMEOUT)
-            }
-        }
+    pub fn address(&self) -> &str {
+        &self.address
     }
 
-    async fn exchange(&'static self, mut request: Request<Full<Bytes>>) -> Result<Response<Relay>> {
+    pub async fn exchange(
+        &'static self,
+        mut request: Outgoing,
+    ) -> Result<Response<Relay>, (Error, Option<Box<Outgoing>>)> {
         loop {
             let pooled = self.idle.borrow_mut().pop();
             let reused = pooled.is_some();
             let mut sender = match pooled {
                 Some(sender) => sender,
-                None => self.connect().await?,
+                None => match self.connect().await {
+                    Ok(sender) => sender,
+                    Err(error) => return Err((error, Some(Box::new(request)))),
+                },
             };
             if reused && sender.ready().await.is_err() {
                 continue;
@@ -75,7 +68,10 @@ impl Upstream {
                 Ok(response) => return Ok(response.map(|body| Relay::new(body, sender, self))),
                 Err(mut error) => match error.take_message() {
                     Some(unsent) if reused => request = unsent,
-                    _ => return Err(error.into_error()).context("upstream exchange"),
+                    unsent => {
+                        let error = Error::new(error.into_error()).context("upstream exchange");
+                        return Err((error, unsent.map(Box::new)));
+                    }
                 },
             }
         }
@@ -91,6 +87,7 @@ impl Upstream {
             .await
             .context("upstream handshake")?;
         spawn_local(connection);
+        bump(&self.node.connects);
         Ok(sender)
     }
 
@@ -101,7 +98,7 @@ impl Upstream {
         }
     }
 
-    fn report(&self, error: Error) {
+    pub fn report(&self, error: Error) {
         let now = Instant::now();
         if self
             .logged

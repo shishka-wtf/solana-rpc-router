@@ -85,6 +85,7 @@ pub fn routes(overrides: &BTreeMap<String, Backend>, head: bool) -> BTreeMap<Str
                 Route {
                     backend,
                     hook: Hook::None,
+                    label: 0,
                 },
             );
         }
@@ -95,6 +96,7 @@ pub fn routes(overrides: &BTreeMap<String, Backend>, head: bool) -> BTreeMap<Str
             Route {
                 backend: *backend,
                 hook: Hook::None,
+                label: 0,
             },
         );
     }

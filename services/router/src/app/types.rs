@@ -30,8 +30,13 @@ pub enum Hook {
     Transaction,
 }
 
+impl Hook {
+    pub const COUNT: usize = Hook::Transaction as usize + 1;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route {
     pub backend: Backend,
     pub hook: Hook,
+    pub label: u8,
 }

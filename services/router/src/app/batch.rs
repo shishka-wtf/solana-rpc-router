@@ -97,7 +97,7 @@ async fn exchange(
     *request.method_mut() = Method::POST;
     *request.uri_mut() = uri;
     *request.headers_mut() = headers;
-    let response = worker.upstreams[backend as usize].send(request).await?;
+    let response = worker.pools[backend as usize].send(request).await?;
     if response.status() != StatusCode::OK {
         return Err(StatusCode::BAD_GATEWAY);
     }

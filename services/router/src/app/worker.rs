@@ -5,11 +5,11 @@ use crate::app::constants::{
 };
 #[cfg(feature = "head")]
 use crate::app::head::Head;
+use crate::app::pool::Pool;
 use crate::app::proxy::handle;
-use crate::app::stats::{Gauges, Stats};
+use crate::app::stats::{Active, Gauges, Stats, bump};
 use crate::app::table::Table;
 use crate::app::types::Backend;
-use crate::app::upstream::Upstream;
 use anyhow::{Context, Result, ensure};
 use core_affinity::CoreId;
 use hyper::header::HeaderMap;
@@ -28,7 +28,7 @@ use tokio::time::{sleep, timeout};
 
 pub struct Worker {
     pub table: &'static Table,
-    pub upstreams: [Upstream; Backend::COUNT],
+    pub pools: [Pool; Backend::COUNT],
     pub stats: &'static [Stats],
     pub own: &'static Stats,
     pub gauges: &'static Gauges,
@@ -41,18 +41,15 @@ pub struct Worker {
 impl Worker {
     pub fn new(app: &App, index: usize) -> Self {
         let own = &app.stats[index];
-        let upstreams = from_fn(|backend| {
-            Upstream::new(
-                app.config
-                    .backends
-                    .address(Backend::ALL[backend])
-                    .to_string(),
+        let pools = from_fn(|backend| {
+            Pool::new(
+                app.config.backends.addresses(Backend::ALL[backend]),
                 &own.backends[backend],
             )
         });
         Self {
             table: app.table,
-            upstreams,
+            pools,
             stats: app.stats,
             own,
             gauges: app.gauges,
@@ -124,11 +121,18 @@ async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     if stream.set_nodelay(true).is_ok() {
-                        let service = service_fn(move |request| handle(worker, request));
+                        let open = Active::new(&worker.own.connections);
+                        let service = service_fn(move |request| {
+                            let _open = &open;
+                            handle(worker, request)
+                        });
                         spawn_local(graceful.watch(http.serve_connection(TokioIo::new(stream), service)));
                     }
                 }
-                Err(_) => sleep(ACCEPT_BACKOFF).await,
+                Err(_) => {
+                    bump(&worker.own.refused);
+                    sleep(ACCEPT_BACKOFF).await;
+                }
             },
             _ = stopped.changed() => break,
         }

@@ -8,7 +8,7 @@ Every choice below was checked with a measurement, or the text says that it was 
 
 1. Take a JSON-RPC request over HTTP.
 2. Find the method name.
-3. Pick one of three backends.
+3. Pick one of three backends, and one of its nodes.
 4. Pass the request there and pass the answer back.
 
 Nothing in this list needs the request to be understood, changed or stored.
@@ -24,16 +24,16 @@ This is the CPU profile of one worker thread under the `mix` load.
 
 | Part | Share of CPU time |
 |---|---|
-| Kernel: TCP send, TCP receive, epoll | 62.6% |
-| HTTP library: hyper, http, httparse | 15.7% |
-| Async runtime: tokio | 11.9% |
-| Allocator, memcpy, byte buffers | 7.4% |
-| Router code | 2.3% |
+| Kernel: TCP send, TCP receive, epoll | 62.3% |
+| HTTP library: hyper, http, httparse | 15.4% |
+| Async runtime: tokio | 11.6% |
+| Allocator, memcpy, byte buffers | 7.1% |
+| Router code | 3.6% |
 | of that: finding the method and the route | 0.3% |
 
 Three conclusions follow, and they drive the rest of the design.
 
-1. The kernel decides the speed. One proxied request needs two reads and two writes, and the router does exactly that: `strace` counts 2.00 `recvfrom` and 2.00 `writev` per request. Entering and leaving the kernel is 2.2% of the CPU time. The rest of the kernel share is the TCP stack doing its work, and no other way to call the kernel would remove that.
+1. The kernel decides the speed. One proxied request needs two reads and two writes, and the router does exactly that: `strace` counts 2.00 `recvfrom` and 2.00 `writev` per request. Entering and leaving the kernel is 2.3% of the CPU time. The rest of the kernel share is the TCP stack doing its work, and no other way to call the kernel would remove that.
 2. The HTTP machinery is the second cost. The code around it must not add work: no locks, no extra tasks, no extra copies, no allocation of its own.
 3. The routing decision is 0.3% of a request. No data structure there can make the service visibly faster. It only has to be small and predictable.
 
@@ -59,8 +59,8 @@ The cost: the kernel spreads new connections over the workers by a hash, not by 
 A few very busy connections can load one worker more than the others.
 RPC traffic behind a load balancer arrives on many connections, so this evens out.
 
-Measured against a naive version that uses the default runtime, a shared client pool, a full JSON parse and buffered responses: 21% more requests per second on one core, 38% fewer user-space instructions per request and 37% fewer L1 data cache misses in user space.
-With two workers on two cores the throughput is 143,256 requests per second, 1.80 times one worker.
+Measured against a naive version that uses the default runtime, a shared client pool, a full JSON parse and buffered responses: 20% more requests per second on one core, 36% fewer user-space instructions per request and 32% fewer L1 data cache misses in user space.
+With two workers on two cores the throughput is 157,522 requests per second, 1.91 times one worker. The two workers were busy 96% and 97% of the time in these runs: the load generator and the mocks did not keep them full, see [benchmarks.md](benchmarks.md#two-workers).
 
 ### Small batches of socket events
 
@@ -108,11 +108,11 @@ Three ways to get the method name out of a body were measured. Nanoseconds per b
 
 | Body | Scanner | serde, borrowed struct | `serde_json::Value` |
 |---|---|---|---|
-| `getSlot`, 55 B | 35 | 95 | 267 |
-| `getAccountInfo`, 129 B | 36 | 141 | 452 |
-| `sendTransaction`, 1731 B | 36 | 297 | 714 |
-| `getMultipleAccounts`, 4668 B | 36 | 1130 | 5911 |
-| the same with `method` after `params` | 774 | 1139 | 5930 |
+| `getSlot`, 55 B | 35 | 96 | 280 |
+| `getAccountInfo`, 129 B | 34 | 140 | 488 |
+| `sendTransaction`, 1731 B | 35 | 303 | 720 |
+| `getMultipleAccounts`, 4668 B | 36 | 1091 | 6094 |
+| the same with `method` after `params` | 765 | 1074 | 5967 |
 
 A JSON tree allocates and costs microseconds for a large body.
 A serde struct that borrows only `method` still has to walk the whole body.
@@ -141,23 +141,107 @@ Nanoseconds per lookup:
 
 | Cache state | Table | `HashMap` | `BTreeMap` |
 |---|---|---|---|
-| warm | 10.9 | 12.3 | 22.7 |
-| table pushed out of L1 | 21.5 | 30.6 | 26.4 |
-| table pushed out of L1 and L2 | 35.4 | 38.8 | 34.9 |
+| warm | 11.0 | 12.3 | 21.7 |
+| table pushed out of L1 | 21.5 | 30.8 | 25.6 |
+| table pushed out of L1 and L2 | 44.4 | 41.8 | 37.5 |
 
-The honest reading: the table saves a few nanoseconds of a request that costs about 12 microseconds of CPU.
-It stays because it is 102 lines, has a fixed worst case and never allocates.
+The honest reading: while the table is in L1 or L2 it saves a few nanoseconds of a request that costs about 12 microseconds of CPU.
+The last row cannot rank the three: for the table it gave between 37 and 53 ns in three runs.
+It stays because it is 125 lines, has a fixed worst case and never allocates.
 A `HashMap` would have been fine too. The route table is not where a router wins or loses.
 
-### Upstream connections: a private stack per worker and backend
+### Upstream connections: a private stack per worker and node
 
-Each worker keeps its idle keep-alive connections to a backend in a `Vec` and takes the newest one.
+Each worker keeps its idle keep-alive connections to a node in a `Vec` and takes the newest one.
 The connection used a moment ago has warm kernel socket state and warm buffers.
-The ones at the bottom stay unused until the backend closes them.
+The ones at the bottom stay unused until the node closes them.
 
-A request is retried in one case only: the connection came from the stack, the backend had already closed it and no byte of the request was written.
-hyper hands the request back in exactly this case.
-Nothing else is retried, because the router cannot know whether a `sendTransaction` reached the node.
+A request is sent a second time only when the node provably never received it. There are two such cases.
+The connection came from the stack, the node had already closed it and no byte of the request was written: hyper hands the request back, and the worker takes the next connection to the same node.
+Or no connection to the node could be opened: then the request goes to another node of the same kind, three nodes at most.
+Nothing else is repeated, because the router cannot know whether a `sendTransaction` reached the node.
+
+### Several nodes: choosing by latency
+
+A backend can have any number of nodes. A worker chooses a node for every request from numbers that only this worker writes, so the choice shares nothing between cores either.
+
+There is one record per worker and node, in one array per worker and backend.
+The first cache line of a record holds what a choice reads and what an answer writes: the requests in flight, the latency estimate, the time of the last answer and the time until which the node rests.
+
+**The rule.** The rating of a node is `latency estimate × (requests in flight + 1)`. The requests in flight are the ones this worker has on that node. The request goes to the lowest rating. The scan starts at a different node each time, so nodes with the same rating take turns.
+
+The estimate says how fast a node is. The requests in flight say how busy this worker already keeps it. The table shows that neither is enough alone.
+It compares seven rules on three mock nodes with one worker and 64 connections: requests per second, and the 99th percentile of the latency.
+
+| Rule | `equal`: requests/s | p99 | `unequal`: requests/s | p99 | `far`: requests/s | p99.9 | sent to the far node |
+|---|---|---|---|---|---|---|---|
+| Round robin | 7,588 | 19.81 ms | 2,626 | 72.47 ms | 6,075 | 32.58 ms | 22,260 |
+| Lowest latency estimate | 2,707 | 28.24 ms | 3,320 | 27.95 ms | 85,369 | 1.42 ms | 2 |
+| Fewest requests in flight | 7,645 | 10.99 ms | 7,115 | 28.07 ms | 85,528 | 32.09 ms | 6,266 |
+| Estimate × (in flight + 1), arithmetic average | 7,598 | 11.24 ms | 7,108 | 18.50 ms | 82,188 | 1.44 ms | 2 |
+| The same, and a slower answer replaces the estimate at once | 7,623 | 10.95 ms | 7,156 | 18.73 ms | 81,646 | 1.43 ms | 165 |
+| The router's rating, the better of two random nodes | 7,640 | 10.97 ms | 7,174 | 18.57 ms | 82,404 | 1.36 ms | 2 |
+| **The router: estimate × (in flight + 1), geometric average** | 7,609 | 10.98 ms | 7,100 | 18.25 ms | 81,716 | 1.49 ms | 2 |
+
+- `equal`: each node answers after 2 ms and serves 8 requests at a time.
+- `unequal`: the same, with 1 ms, 2 ms and 8 ms.
+- `far`: two nodes answer at once, the third after 30 ms, as a node in another region would. No limit on requests served at a time, so here the router is the bottleneck.
+
+What the table says:
+
+- Round robin is held back by the slowest node. With unequal nodes it reaches 2,626 requests per second where the router's rule reaches 7,100.
+- The lowest estimate alone sends every request to the node that looks fastest at the moment, until that node is the slowest. Three equal nodes then do the work of one: 2,707 requests per second against 7,609.
+- The fewest requests in flight alone does not see speed. It sent 0.7% of the requests to the far node, and its 99.9th percentile is 32.09 ms against 1.49 ms. With unequal nodes it keeps as many requests waiting on the slowest node as on the fastest, and its 99th percentile is 28.07 ms against 18.25 ms.
+- With both factors the far node got 2 requests in a whole run: its trials, one every 10 seconds.
+
+Every run is 10 seconds after one second of warm-up, and no request failed in any of them. The `equal` and `unequal` cells are one run each. The `far` cells are medians of 4 runs for the router's rule, its arithmetic variant and the fewest requests in flight, and one run for the others. The last column counts the requests of the whole run, warm-up included.
+
+In `far` the core of the worker is the limit, so the rate there does not rank the rules. The fewest requests in flight even shows the highest rate: its requests to the far node take 30 ms each, so about 17 of the 64 connections of the load generator wait there at any moment, and the worker has fewer connections to serve. Read the 99.9th percentile and the last column.
+
+**The estimate.** A sample is the time from sending the request until the head of the answer. The body does not count: its time depends on the size of the answer and on how fast the client reads.
+The estimate is a moving average over about one second. A new sample gets the weight `time since the last update / 1 s`, at most 1, so the estimate covers the same last second at 10 answers per second and at 10,000.
+It is updated at most once per millisecond and node. An update costs a `pow`, 31 ns, and a thousand samples are enough for an average over one second. An answer that comes sooner costs 1.6 ns here and still goes into the histogram of the node.
+
+The average is geometric: `estimate × (sample / estimate)^weight`. A sample moves the estimate by a factor, not by its length.
+The reason is the mix of methods. A `getProgramAccounts` can take a thousand times longer than a `getAccountInfo` on the same healthy node. In an arithmetic average one such call outweighs a thousand small ones, and the estimate tells more about which calls a node happened to get than about the node.
+
+The same rules with heavy calls in the load: one call in a hundred is a `getProgramAccounts`, and a mock answers it 200 ms later than the others.
+
+| Rule | `unequal` with heavy calls: requests/s | `far` with heavy calls: requests/s | sent to the far node |
+|---|---|---|---|
+| Round robin | 2,109 | 5,121 | 33.3% |
+| Lowest latency estimate | 1,564 | 23,186 | 0.0% |
+| Fewest requests in flight | 4,228 | 20,402 | 3.2% |
+| Estimate × (in flight + 1), arithmetic average | 4,212 | 11,986 | 9.1% |
+| The same, and a slower answer replaces the estimate at once | 4,208 | 20,518 | 3.0% |
+| The router's rating, the better of two random nodes | 4,264 | 25,108 | 0.2% |
+| **The router: estimate × (in flight + 1), geometric average** | 4,279 | 24,930 | 0.2% |
+
+The first column is `unequal`, one run. The other two are `far`, medians of two runs. With one call in a hundred taking 200 ms the 99th percentile falls between the two kinds of calls and jumps from run to run, so the table has no latency column.
+
+- With `unequal` nodes every rule that looks at the requests in flight reaches the same rate, 4,208 to 4,279 requests per second. These nodes serve 8 requests at a time, and the requests in flight show which one is full.
+- With a far node the arithmetic average sent 9% of the requests there and reached 11,986 requests per second, against 0.2% and 24,930 for the geometric one. The reason follows from the rule and was not measured apart: after a quiet moment the next answer has a large weight, and a heavy call is what is still in flight when a node goes quiet. A 200 ms answer with the weight 0.1 lifts an arithmetic estimate of 0.1 ms to 20 ms and a geometric one to 0.2 ms. In a trace of one run the geometric estimates of the near nodes moved between 2 and 6 ms: far above their real latency, and still below the 30 ms of the far node.
+- The fewest requests in flight sent 3.2% of the requests to the far node and reached 20,402 requests per second. This reason also follows from the rule and was not measured apart: the heavy calls that wait on the near nodes make them look as busy as the far one.
+
+**Trials.** A node without a fresh estimate has the rating 0 while it has nothing in flight, so it gets the next request. With that request in flight it is last in line, so there is one trial at a time.
+This measures a new node, a node that got no request for 10 seconds, and a node that comes back from a rest.
+
+**Failures.** A node fails when no connection can be opened in 3 seconds, when the connection breaks, when the answer does not start in 60 seconds, or when the answer has status 5xx or 429. Such an answer still goes to the client.
+The estimate of a failed node is dropped and the node rests for 10 seconds. While another node is in service, a resting node gets nothing. When every node of a kind rests, the requests go to all of them in turn: the router never refuses a request on its own.
+A node that answers late needs no rule of its own. Its late answers make its estimate long, so it gets nothing until the estimate is 10 seconds old, and then one trial.
+[benchmarks.md](benchmarks.md#when-a-node-fails) shows what a client sees when a node is down, dies, stops or answers `503`.
+
+**Why a scan over all nodes.** The scan reads one cache line per node: 7 ns for 3 nodes and 132 ns for 64, in a request that costs about 12 µs.
+Picking the better of two random nodes costs the same for any number of nodes, but with a few unequal nodes the pair can hold two slow ones.
+With one near node and two nodes 30 ms away it reached 6,019 requests per second where the scan reached 82,826: one pair in three holds the two far nodes.
+
+**What this design cannot do.**
+
+- A worker learns only from its own requests. With many workers and little traffic each worker has few samples, and each worker sends its own trials.
+- The router does not test nodes by itself. Every trial is a request of a client. A node that accepts connections and never answers holds the requests that are in flight on it for 60 seconds, and then one trial per worker about every 70 seconds.
+- A request that was sent is not repeated, also not a read that would be safe to repeat. So the requests in flight on a node that dies get a `502`.
+- Before a worker has its first estimates it knows nothing, and its first requests go to all nodes in turn.
+- The rating knows nothing about data. A node that fell behind the cluster answers fast and keeps its rating.
 
 ### Timeouts
 
@@ -317,11 +401,43 @@ The parts of a split batch are requested without `Accept-Encoding`, because the 
 The router produces HTTP errors only, with an empty body. It never writes a JSON-RPC error.
 A client can always tell a failure of the router from an answer of a backend.
 
-### Counters
+### Metrics
 
-Each worker has its own block of counters. The block starts on a cache line of its own and only its worker writes to it, with a plain load and store.
-`GET /health` sums the blocks.
+Each worker has its own block of counters, gauges and histograms. The block starts on a cache line of its own and only its worker writes to it, with a plain load and store and never a locked instruction.
+`GET /health` and `GET /metrics` read the blocks of all workers and add them up.
 There is no shared counter, so no cache line travels between cores on the request path.
+
+What is measured follows two checklists from Brendan Gregg's *Systems Performance*: rate, errors and duration for the service, and utilization, saturation and errors (the USE method) for every resource the service depends on.
+
+| What | Rate or utilization | Saturation | Errors | Duration |
+|---|---|---|---|---|
+| Requests, by method | `router_request_seconds_count` | `router_inflight_requests` | `router_rejected_total` by status | `router_request_seconds` |
+| A node | `router_node_requests_total` | `router_node_pending`, `router_node_rating_seconds` | `router_node_failures_total`, `router_node_timeouts_total`, `router_node_retries_total`, `router_node_resting` | `router_node_seconds`, `router_node_latency_seconds` |
+| The CPU of a worker thread | rate of `router_thread_cpu_seconds_total`, 1 is a full core | rate of `router_thread_runqueue_seconds_total` | | |
+| Connections | `router_client_connections`, `router_node_connects_total` | | `router_accept_errors_total` | |
+| File descriptors | `process_open_fds` of `process_max_fds` | | | |
+| Memory | `process_resident_memory_bytes`, `router_head_bytes`, `router_head_memo_bytes` of `router_head_memo_limit_bytes` | | | |
+| Network | `router_request_bytes_total`, `router_response_bytes_total` | | | |
+| Encoder threads of the head cache | `router_head_encoders_busy` of `router_head_encoders` | `router_head_encoder_refusals_total` | | |
+| The block stream of the head cache | `router_head_slot`, `router_head_finalized_slot` | | `router_head_streams_total` above 1 | |
+
+What the load is made of, the first question of the book's workload characterization, reads from the same page: the calls by `method`, the bytes in and out, the answers the router compressed by `coding` (`router_compressed_total`) and the answers given from the head cache (`router_head_hits_total`).
+
+Latency is kept as a distribution, not as an average. A histogram has power-of-two buckets from 1 µs to 67 s, the shape of the latency histograms in Gregg's tools: 28 counters in four cache lines per worker and method or node.
+A cache line holds seven neighbouring buckets and the part of the sum that belongs to them, so a sample writes one line, and the samples of one method or node mostly fall into the same line.
+
+The CPU time and the run-queue time of a thread are not measured by the router. The kernel keeps both, and the metrics page reads them from `/proc/self/task/*/schedstat` when it is scraped. The same holds for memory and file descriptors. The request path pays nothing for them.
+
+What a request does pay: four readings of the clock, two histogram updates, a few stores into the worker's own block, and once per millisecond and node the update of the latency estimate.
+With one node per backend the node choice and the metrics together cost 1,120 user-space instructions and 42 L1 misses per request, 3.6% more instructions than before both existed, see [benchmarks.md](benchmarks.md#what-they-cost). About half of the instructions are the four readings of the clock.
+
+The metrics page is built on the worker that got the scrape: 1,924 lines when every method has been called, and 1,747 µs of that worker's CPU for a scrape over a new connection. The other requests of that worker wait meanwhile, once per scrape. The page is formatted with plain `format!` calls: it is not on the request path.
+
+Left out on purpose:
+
+- JSON-RPC error codes. The router does not read answers.
+- Numbers of the host: CPUs, memory, disks, network cards, TCP queues. node_exporter has them.
+- Anything per client. The router does not know clients.
 
 ### Build
 
@@ -338,13 +454,13 @@ Hardware counters for one request under the `mix` load:
 
 | Per request | Router, user | Naive, user | Router, kernel | Naive, kernel |
 |---|---|---|---|---|
-| Instructions | 31,267 | 50,534 | 37,541 | 37,662 |
-| Cycles | 17,231 | 26,461 | 29,281 | 29,656 |
-| L1 data cache misses | 349 | 557 | 504 | 630 |
-| Last-level cache misses | 11.8 | 15.3 | 24.6 | 28.6 |
-| Branch misses | 26.5 | 60.4 | 89.4 | 81.1 |
+| Instructions | 32,432 | 50,542 | 37,582 | 37,665 |
+| Cycles | 17,482 | 27,130 | 28,294 | 31,012 |
+| L1 data cache misses | 384 | 561 | 509 | 649 |
+| Last-level cache misses | 12.2 | 26.9 | 24.2 | 51.4 |
+| Branch misses | 19.7 | 62.7 | 66.3 | 87.4 |
 
-Where the L1 misses of the router's user space come from, by crate: tokio 36%, hyper 22%, the allocator 6%, memcpy 12%, http and httparse 10%, bytes 6%, the router 7%.
+Where the L1 misses of the router's user space come from, by crate: tokio 32%, hyper 22%, the allocator 6%, memcpy 12%, http and httparse 10%, bytes 6%, the router 12%.
 The misses left are in the I/O registration of tokio, in moving futures and requests between the two tasks, and in malloc. They belong to the libraries, not to the routing.
 
 What the router does for the caches:
@@ -353,7 +469,8 @@ What the router does for the caches:
 - Socket events are handled in small batches, so the data of a request is still in L1 when its next step runs.
 - The route table answers from one cache line.
 - The signature index of the head cache answers from one cache line, also when the signature is unknown.
-- Counters of one worker never share a cache line with another worker.
+- Counters and histograms of one worker never share a cache line with another worker.
+- What the choice of a node reads is one cache line per node, in one array per worker.
 - The newest upstream connection is reused first.
 - The request body and the response body are not copied in user space.
 - The router's own code allocates nothing on the single-call path.
@@ -380,7 +497,7 @@ The slot filter tells which slot is finalized.
 **Signature index.** A lossy hash table. One bucket is one 64-byte cache line with four entries of hash and place.
 A new entry replaces the entry of the oldest slot in its bucket.
 A wrong or lost entry is harmless: every hit is checked against the real signature after decoding, and a miss goes to the backend.
-A lookup costs about 55 ns in a 64 MiB index, hit or miss. This is the price each `getTransaction` pays when the cache is on.
+A lookup costs about 62 ns in a 64 MiB index, hit or miss. This is the price each `getTransaction` pays when the cache is on.
 
 **Encoding.** The stored protobuf is decoded with `solana-storage-proto` and turned into JSON by `solana-transaction-status`, the code an Agave node uses.
 The answers therefore have Agave's shape, including `jsonParsed`. A check against mainnet is in benchmarks.md.
@@ -417,24 +534,31 @@ These were measured while the service was being written, on the revision of that
 | One copy of the ring per worker | The lock of the shared ring costs nanoseconds next to an encode. Not built. |
 | A wider signature index, 8192 places per slot | The sampled mainnet blocks carried a few hundred transactions. 4096 places keep all of them and use half the memory. |
 | Checking the whole JSON-RPC envelope in the cache | Would only change answers to malformed calls. Documented as a limit. |
+| Choosing a node by round robin, by the fewest requests in flight, by the lowest estimate, with an arithmetic average or from two random nodes | Each loses in at least one setup. See [Several nodes](#several-nodes-choosing-by-latency). |
+| Updating the latency estimate with every answer | One `pow` per request: about 150 instructions and 9 L1 misses, because its tables leave the cache between two calls. Now at most once per millisecond and node. |
+| A histogram with its sum on a cache line of its own | A sample wrote two lines. Now every line carries the part of the sum of its seven buckets. |
+| A wrapper future per connection to count it, and a tuple of the reply and its method label | A reply is 400 bytes, and each layer moved it once more: 436 more instructions of `memmove` per request. The counter now lives in the service closure and the label comes back through a reference: 188 more. |
+| Fewer readings of the clock per request | The four readings are about half of what node lists and metrics add to a request. Passing two timestamps through the call chain would save two of them. Not built. |
 
 ## How the code is laid out
 
 | File | Lines | What it does |
 |---|---|---|
 | `main.rs` | 18 | Load the config, start the app. |
-| `app/mod.rs` | 125 | Build the table, start one thread per worker, wait for a signal, stop. |
-| `app/worker.rs` | 139 | One worker: listener, runtime, accept loop, graceful stop. |
-| `app/proxy.rs` | 154 | One request: read, route, forward, relay. |
-| `app/upstream.rs` | 168 | Connection stack of one backend, retry rule, `Relay`. |
-| `app/compress.rs` | 337 | Codings, the streamed compression in steps, encoder reuse, stored streams with an appended tail. |
+| `app/mod.rs` | 135 | Build the table, start one thread per worker, wait for a signal, stop. |
+| `app/worker.rs` | 143 | One worker: listener, runtime, accept loop, graceful stop. |
+| `app/proxy.rs` | 191 | One request: read, route, forward, relay. |
+| `app/pool.rs` | 182 | The nodes of one backend: the latency estimate, the choice, the second attempt. |
+| `app/upstream.rs` | 165 | Connection stack of one node, `Relay`. |
+| `app/compress.rs` | 367 | Codings, the streamed compression in steps, encoder reuse, stored streams with an appended tail. |
 | `app/scan.rs` | 143 | The scanner: `method`, members, array elements. |
-| `app/table.rs` | 102 | The route table. |
+| `app/table.rs` | 125 | The route table. |
 | `app/batch.rs` | 139 | Split a batch, merge the answers. |
-| `app/methods.rs` | 107 | The three method lists. |
-| `app/stats.rs` | 71 | Counters and the `/health` text. |
-| `app/config.rs`, `constants.rs`, `types.rs` | 144 | Config file, tuning constants, `Backend` and `Route`. |
-| `app/head/*` | 602 | Head cache: ingest, ring, index, answers. Compiled only with the `head` feature. |
+| `app/methods.rs` | 109 | The three method lists. |
+| `app/stats.rs` | 184 | Counters and histograms of one worker, the `/health` text. |
+| `app/metrics.rs` | 454 | The `/metrics` page. |
+| `app/config.rs`, `constants.rs`, `types.rs` | 194 | Config file, tuning constants, `Backend` and `Route`. |
+| `app/head/*` | 613 | Head cache: ingest, ring, index, answers. Compiled only with the `head` feature. |
 
 Conventions:
 
@@ -442,12 +566,12 @@ Conventions:
 - No `unwrap`, `expect` or `panic!` in the service. Errors carry a context and go up.
 - Numbers that tune behaviour live in `constants.rs`. Sizes come from `size_of`, not from literals.
 - The code is formatted by `cargo fmt` with its default settings.
-- The service has no test suite of its own. Its behaviour is checked from outside by `services/bench`: 84 cases against mock backends before every benchmark run, and self-checks at the start of the micro benchmark.
+- The service has no test suite of its own. Its behaviour is checked from outside by `services/bench`: 91 cases against mock backends before every benchmark run, and self-checks at the start of the micro benchmark.
 
 ## Limits and next steps
 
 - HTTP/1.1 only, no TLS, no WebSocket.
-- No health-based choice between several nodes of one kind. One address per backend.
+- Several nodes: no test of a node without a client request and no check of how far a node is behind the cluster. A probe with `getHealth` or `getSlot` per node would find a hung or sick node at no cost to a client and would let the router skip a node that is behind. A read that was sent to a node that died could be sent again to another node. The router does not do it, because that needs a list of the methods that are safe to repeat. One estimate per node covers all methods. Estimates are per worker. The list of nodes is read at start only. The head cache follows one Geyser endpoint.
 - Large responses are bound by kernel copies. `splice` or io_uring could remove one copy. Neither was tried.
 - Compression: gzip and zstd only, no brotli. The `q` weights of `Accept-Encoding` are read only to see a refusal. `Cache-Control: no-transform` is not checked. Trailers of a backend answer are dropped when the router compresses it.
 - Head cache: encode popular `getBlock` shapes when a block arrives, as Superbank can; support Superbank's `footer` option; pin the encoder threads; a faster base58 would cut the cost of a `getTransaction` answer several times.

@@ -61,6 +61,7 @@ async fn follow(head: &'static Head, endpoint: &str) -> Result<()> {
         .await
         .context("geyser subscribe")?;
     info(LoggerTitle::HeadStreamStarted, None::<String>);
+    head.gauges.streams.fetch_add(1, Ordering::Relaxed);
     loop {
         let update = timeout(STREAM_IDLE_TIMEOUT, updates.next())
             .await

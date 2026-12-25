@@ -63,7 +63,7 @@ pub async fn answer(
     if let Some(coding) = open.coding {
         reply.headers_mut().insert(CONTENT_ENCODING, coding.value());
     }
-    bump(&worker.own.head);
+    bump(&worker.own.hits[hook as usize]);
     Some(reply)
 }
 

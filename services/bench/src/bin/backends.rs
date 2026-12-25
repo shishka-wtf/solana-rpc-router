@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use bench::{
-    BLOCK_BYTES, BLOCK_ID, BLOCK_METHOD, DEFLATE, JSON, MEDIUM_BYTES, MEDIUM_ID, MEDIUM_METHOD,
-    PAD_BYTES, pad,
+    BLOCK_BYTES, BLOCK_ID, BLOCK_METHOD, DEFLATE, HEAVY_METHOD, JSON, MEDIUM_BYTES, MEDIUM_ID,
+    MEDIUM_METHOD, PAD_BYTES, knob, pad,
 };
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
@@ -10,35 +10,49 @@ use hyper::body::{Bytes, Incoming};
 use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1::Builder;
 use hyper::service::service_fn;
-use hyper::{Request, Response};
+use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use solana_rpc_router::app::config::Config;
 use solana_rpc_router::app::types::Backend;
 use std::convert::Infallible;
+use std::env::var;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::time::sleep;
 
 struct Mock {
     name: &'static str,
     pad: String,
     medium: Bytes,
     block: Bytes,
+    delay: Duration,
+    heavy: Duration,
+    limit: Semaphore,
+    status: StatusCode,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = Config::load()?;
-    let mut servers = Vec::with_capacity(Backend::COUNT);
+    let only = var("ONLY").ok();
+    let mut servers = Vec::new();
     for backend in Backend::ALL {
-        let listener = TcpListener::bind(config.backends.address(*backend))
-            .await
-            .context("mock bind")?;
-        servers.push(tokio::spawn(serve(
-            listener,
-            Arc::new(mock(backend.name())),
-        )));
+        let mock = Arc::new(mock(backend.name())?);
+        for address in config.backends.addresses(*backend) {
+            let port = address.rsplit(':').next().unwrap_or_default();
+            if only
+                .as_ref()
+                .is_some_and(|only| !only.split(',').any(|served| served == port))
+            {
+                continue;
+            }
+            let listener = TcpListener::bind(address).await.context("mock bind")?;
+            servers.push(tokio::spawn(serve(listener, mock.clone())));
+        }
     }
     for server in servers {
         server.await.context("mock task")??;
@@ -46,7 +60,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn mock(name: &'static str) -> Mock {
+fn mock(name: &'static str) -> Result<Mock> {
     let medium = Bytes::from(answer(
         name,
         MEDIUM_METHOD,
@@ -59,12 +73,17 @@ fn mock(name: &'static str) -> Mock {
         &pad(BLOCK_BYTES),
         &Value::from(BLOCK_ID),
     ));
-    Mock {
+    Ok(Mock {
         name,
         pad: pad(PAD_BYTES),
         medium,
         block,
-    }
+        delay: Duration::from_millis(knob("DELAY_MS", 0)? as u64),
+        heavy: Duration::from_millis(knob("HEAVY_MS", 0)? as u64),
+        limit: Semaphore::new(knob("LIMIT", Semaphore::MAX_PERMITS)?),
+        status: StatusCode::from_u16(knob("STATUS", StatusCode::OK.as_u16().into())? as u16)
+            .context("mock status")?,
+    })
 }
 
 async fn serve(listener: TcpListener, mock: Arc<Mock>) -> Result<()> {
@@ -91,8 +110,21 @@ async fn handle(
         Ok(collected) => collected.to_bytes(),
         Err(_) => Bytes::new(),
     };
+    let heavy = body
+        .windows(HEAVY_METHOD.len())
+        .any(|window| window == HEAVY_METHOD.as_bytes());
+    let wait = if heavy {
+        mock.delay + mock.heavy
+    } else {
+        mock.delay
+    };
+    let _served = mock.limit.acquire().await;
+    if !wait.is_zero() {
+        sleep(wait).await;
+    }
     let reply = reply(&mock, &body);
     let mut response = Response::new(Full::new(if deflated { deflate(&reply) } else { reply }));
+    *response.status_mut() = mock.status;
     response
         .headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(JSON));

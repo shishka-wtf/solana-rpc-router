@@ -1,10 +1,13 @@
 use anyhow::{Context, Result, ensure};
-use bench::{BLOCK_BYTES, BLOCK_ID, BLOCK_METHOD, DEFLATE, call, exchange, health, raw, request};
+use bench::{
+    BLOCK_BYTES, BLOCK_ID, BLOCK_METHOD, DEFLATE, METRICS_PATH, call, exchange, get, health, raw,
+    request,
+};
 use flate2::Compression;
 use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::GzEncoder;
 use hyper::body::Bytes;
-use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, HeaderName, HeaderValue};
+use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use serde_json::{Value, json};
 use solana_rpc_router::app::config::Config;
@@ -12,10 +15,15 @@ use solana_rpc_router::app::methods::{AGAVE, CLOUDBREAK, SUPERBANK};
 use solana_rpc_router::app::types::Backend;
 use std::env::var;
 use std::io::{Read, Write};
+use tokio::net::TcpStream;
 
 const GZIP: &str = "gzip";
 const ZSTD: &str = "zstd";
 const BOMB_BYTES: usize = 2 << 20;
+const METRICS_TEXT: &str = "text/plain";
+const SLOT_BUCKETS: &str = r#"router_request_seconds_bucket{method="getSlot","#;
+const SLOT_COUNT: &str = r#"router_request_seconds_count{method="getSlot"}"#;
+const REJECTIONS: [&str; 4] = ["400", "405", "413", "415"];
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -27,6 +35,8 @@ async fn main() -> Result<()> {
     cases += batches(&target).await?;
     cases += transport(&target).await?;
     cases += codings(&target).await?;
+    cases += metrics(&target).await?;
+    cases += pools(&target, &config).await?;
     println!("check: {cases} cases ok");
     Ok(())
 }
@@ -225,7 +235,7 @@ async fn transport(target: &str) -> Result<usize> {
     );
     let stats = health(target).await?;
     ensure!(
-        stats["cloudbreak"]["requests"].as_u64() > Some(0),
+        stats["cloudbreak"][0]["requests"].as_u64() > Some(0),
         "health: {stats}"
     );
     let body = call(9, "getSlot", "[]");
@@ -390,4 +400,99 @@ async fn codings(target: &str) -> Result<usize> {
         served(&replies[id - 1], backend, method, json!(id))?;
     }
     Ok(11)
+}
+
+async fn metrics(target: &str) -> Result<usize> {
+    let reply = get(target, METRICS_PATH).await?;
+    ensure!(
+        reply.status() == StatusCode::OK
+            && reply
+                .headers()
+                .get(CONTENT_TYPE)
+                .is_some_and(|kind| kind.as_bytes().starts_with(METRICS_TEXT.as_bytes())),
+        "metrics reply: {:?}",
+        reply.headers()
+    );
+    let page = String::from_utf8(reply.body().to_vec()).context("metrics text")?;
+    let mut samples = Vec::new();
+    for line in page.lines().filter(|line| !line.starts_with('#')) {
+        let (series, value) = line.rsplit_once(' ').context("metric line")?;
+        let value: f64 = value
+            .parse()
+            .with_context(|| format!("metric value: {line}"))?;
+        ensure!(
+            page.contains(&format!(
+                "# TYPE {} ",
+                series
+                    .split('{')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches("_bucket")
+                    .trim_end_matches("_sum")
+                    .trim_end_matches("_count")
+            )),
+            "metric without a type: {line}"
+        );
+        samples.push((series, value));
+    }
+    let value = |wanted: &str| {
+        samples
+            .iter()
+            .find(|(series, _)| *series == wanted)
+            .map(|(_, value)| *value)
+    };
+    let buckets: Vec<f64> = samples
+        .iter()
+        .filter(|(series, _)| series.starts_with(SLOT_BUCKETS))
+        .map(|(_, value)| *value)
+        .collect();
+    ensure!(
+        buckets.is_sorted() && buckets.last().copied() == value(SLOT_COUNT) && buckets.len() > 1,
+        "request histogram: {buckets:?}"
+    );
+    for status in REJECTIONS {
+        ensure!(
+            value(&format!("router_rejected_total{{status=\"{status}\"}}")) > Some(0.0),
+            "rejections with {status}"
+        );
+    }
+    for series in [
+        "process_open_fds",
+        "process_resident_memory_bytes",
+        "router_request_bytes_total",
+        "router_response_bytes_total",
+        r#"router_thread_cpu_seconds_total{thread="router-0"}"#,
+        r#"router_compressed_total{coding="zstd"}"#,
+    ] {
+        ensure!(value(series) > Some(0.0), "metric {series}");
+    }
+    let open: f64 = samples
+        .iter()
+        .filter(|(series, _)| series.starts_with("router_client_connections{"))
+        .map(|(_, value)| value)
+        .sum();
+    ensure!(open > 0.0, "open client connections: {open}");
+    Ok(4)
+}
+
+async fn pools(target: &str, config: &Config) -> Result<usize> {
+    let stats = health(target).await?;
+    let mut cases = 0;
+    for backend in Backend::ALL {
+        for (index, address) in config.backends.addresses(*backend).iter().enumerate() {
+            let node = &stats[backend.name()][index];
+            let alive = TcpStream::connect(address).await.is_ok();
+            ensure!(
+                node["address"] == address.as_str() && node["requests"].as_u64() > Some(0),
+                "node without requests: {node}"
+            );
+            ensure!(
+                (node["failures"].as_u64() == Some(0)) == alive,
+                "failures of a node that is {}: {node}",
+                if alive { "up" } else { "down" }
+            );
+            cases += 1;
+        }
+    }
+    Ok(cases)
 }

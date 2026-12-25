@@ -1,4 +1,6 @@
-use crate::app::constants::{CACHE_LINE, HASH_MULTIPLIER, SEED_ATTEMPTS, SLOTS_PER_METHOD};
+use crate::app::constants::{
+    BATCH_METHOD, CACHE_LINE, HASH_MULTIPLIER, OTHER_METHOD, SEED_ATTEMPTS, SLOTS_PER_METHOD,
+};
 use crate::app::types::Route;
 use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
@@ -19,6 +21,8 @@ pub struct Table {
     slots: Box<[Slot]>,
     seed: u64,
     pub fallback: Route,
+    pub batch: u8,
+    pub labels: Box<[String]>,
 }
 
 impl Table {
@@ -29,6 +33,20 @@ impl Table {
                 "route method name length: {method}"
             );
         }
+        ensure!(
+            routes.len() < u8::MAX as usize,
+            "route count: {}",
+            routes.len()
+        );
+        let fallback = Route {
+            label: routes.len() as u8,
+            ..fallback
+        };
+        let labels = routes
+            .keys()
+            .cloned()
+            .chain([OTHER_METHOD, BATCH_METHOD].map(String::from))
+            .collect();
         let capacity = (routes.len() * SLOTS_PER_METHOD).next_power_of_two();
         for seed in 0..SEED_ATTEMPTS {
             if let Some(slots) = place(routes, fallback, capacity, seed) {
@@ -36,6 +54,8 @@ impl Table {
                     slots,
                     seed,
                     fallback,
+                    batch: fallback.label + 1,
+                    labels,
                 });
             }
         }
@@ -65,7 +85,7 @@ fn place(
         route: fallback,
     };
     let mut slots = vec![empty; capacity].into_boxed_slice();
-    for (method, route) in routes {
+    for (position, (method, route)) in routes.iter().enumerate() {
         let name = method.as_bytes();
         let slot = &mut slots[index(seed, name, capacity)];
         if slot.len != 0 {
@@ -73,7 +93,10 @@ fn place(
         }
         slot.name[..name.len()].copy_from_slice(name);
         slot.len = name.len() as u8;
-        slot.route = *route;
+        slot.route = Route {
+            label: position as u8,
+            ..*route
+        };
     }
     Some(slots)
 }

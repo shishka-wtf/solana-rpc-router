@@ -5,14 +5,18 @@ use flate2::write::GzEncoder;
 use serde::Deserialize;
 use serde_json::Value;
 use solana_rpc_router::app::compress::{Coding, Open};
+use solana_rpc_router::app::constants::{LATENCY_STEP, LATENCY_WINDOW, NODE_RETEST, OTHER_METHOD};
 use solana_rpc_router::app::methods::routes;
+use solana_rpc_router::app::pool::{Node, choose, now};
 use solana_rpc_router::app::scan::{Envelope, envelope, first, split};
+use solana_rpc_router::app::stats::Histogram;
 use solana_rpc_router::app::table::Table;
 use solana_rpc_router::app::types::{Backend, Hook, Route};
 use std::collections::{BTreeMap, HashMap};
 use std::hint::black_box;
 use std::io::{Read, Write};
 use std::ops::RangeInclusive;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 const SAMPLES: usize = 9;
@@ -29,7 +33,13 @@ const NANOS: f64 = 1e9;
 const FALLBACK: Route = Route {
     backend: Backend::Agave,
     hook: Hook::None,
+    label: 0,
 };
+const POOLS: [usize; 4] = [1, 3, 8, 64];
+const MICRO: u64 = 1_000;
+const ANSWER_GAP: u64 = 12 * MICRO;
+const ANSWER_TIME: u64 = 100 * MICRO;
+const HEAVY_TIME: u64 = 100_000 * MICRO;
 
 #[derive(Deserialize)]
 struct Call<'a> {
@@ -115,9 +125,88 @@ fn main() {
             chilled[2] - empty
         );
     }
+    pool();
     #[cfg(feature = "head")]
     index();
     compression();
+}
+
+fn pool() {
+    let retest = NODE_RETEST.as_nanos() as u64;
+    let nodes: Vec<Node> = (0..3).map(|_| Node::default()).collect();
+    let answer = |node: usize, micros: u64, at: u64| nodes[node].answered(at - micros * MICRO, at);
+    let start = retest;
+    for turn in 0..nodes.len() {
+        assert_eq!(choose(&nodes, turn, start), turn, "new nodes in turn");
+    }
+    for (node, micros) in [300, 100, 200].into_iter().enumerate() {
+        answer(node, micros, start);
+    }
+    for turn in 0..nodes.len() {
+        assert_eq!(choose(&nodes, turn, start), 1, "the fastest node");
+    }
+    nodes[1].pending.store(2, Ordering::Relaxed);
+    assert_eq!(choose(&nodes, 0, start), 2, "requests in flight count");
+    nodes[1].pending.store(0, Ordering::Relaxed);
+    nodes[1].failed(start);
+    assert_eq!(choose(&nodes, 1, start), 2, "a failed node rests");
+    let rested = start + retest + 1;
+    answer(0, 300, rested);
+    answer(2, 200, rested);
+    assert_eq!(choose(&nodes, 0, rested), 1, "a rested node is tried");
+    nodes[1].pending.store(1, Ordering::Relaxed);
+    assert_eq!(choose(&nodes, 0, rested), 2, "one trial at a time");
+    nodes[1].pending.store(0, Ordering::Relaxed);
+    answer(1, 100, rested);
+    let heavy = rested + LATENCY_WINDOW.as_nanos() as u64 / 100;
+    nodes[1].answered(heavy - HEAVY_TIME, heavy);
+    let estimate = nodes[1].latency(heavy).expect("latency estimate") / MICRO as f64;
+    assert!(
+        (100.0..110.0).contains(&estimate),
+        "a heavy answer moves the estimate by a factor: {estimate}"
+    );
+    let stale = heavy + retest + 1;
+    answer(1, 100, stale);
+    answer(2, 200, stale);
+    assert_eq!(choose(&nodes, 1, stale), 0, "an old estimate expires");
+
+    println!(
+        "\n{:<34} {:>10} {:>10} {:>10} {:>10}",
+        "choose a node, ns", "1 node", "3 nodes", "8 nodes", "64 nodes"
+    );
+    let costs = POOLS.map(|size| {
+        let nodes: Vec<Node> = (0..size).map(|_| Node::default()).collect();
+        for (index, node) in nodes.iter().enumerate() {
+            node.answered(start - (index as u64 + 1) * ANSWER_TIME, start);
+        }
+        let mut turn = 0;
+        measure(|| {
+            turn = (turn + 1) % nodes.len();
+            choose(black_box(&nodes), turn, black_box(start))
+        })
+    });
+    println!(
+        "{:<34} {:>10.1} {:>10.1} {:>10.1} {:>10.1}",
+        "every node measured", costs[0], costs[1], costs[2], costs[3]
+    );
+    let node = Node::default();
+    let mut at = start;
+    let mut slow = 0;
+    let [update, skip] = [LATENCY_STEP.as_nanos() as u64, ANSWER_GAP].map(|gap| {
+        measure(|| {
+            at += gap;
+            slow ^= 1;
+            black_box(&node).answered(at - ANSWER_TIME * (1 + slow), at)
+        })
+    });
+    let histogram = Histogram::default();
+    let record = measure(|| black_box(&histogram).record(black_box(ANSWER_TIME)));
+    let clock = measure(now);
+    println!("\n{:<34} {:>10}", "per request, ns", "cost");
+    println!("{:<34} {update:>10.1}", "update the latency estimate");
+    println!("{:<34} {skip:>10.1}", "answers 12 µs apart");
+    println!("{:<34} {record:>10.1}", "record into a histogram");
+    println!("{:<34} {clock:>10.1}", "read the clock");
 }
 
 fn compression() {
@@ -364,19 +453,29 @@ fn cold(evictor: &[u8], names: &[String], lookup: impl Fn(&str) -> usize) -> f64
 }
 
 fn verify(bodies: &[(&'static str, String)], routes: &BTreeMap<String, Route>, table: &Table) {
-    for (method, route) in routes {
-        assert_eq!(table.lookup(method.as_bytes()), *route, "{method}");
+    let expected = |name: &str| match routes.keys().position(|method| method == name) {
+        Some(label) => Route {
+            label: label as u8,
+            ..routes[name]
+        },
+        None => table.fallback,
+    };
+    assert_eq!(
+        (table.fallback.backend, table.fallback.hook),
+        (FALLBACK.backend, FALLBACK.hook)
+    );
+    assert_eq!(table.labels[table.fallback.label as usize], OTHER_METHOD);
+    for method in routes.keys() {
+        let found = table.lookup(method.as_bytes());
+        assert_eq!(found, expected(method), "{method}");
+        assert_eq!(table.labels[found.label as usize], *method);
         for other in [
             &method[1..],
             &method[..method.len() - 1],
             &format!("{method}x"),
             &method.to_uppercase(),
         ] {
-            assert_eq!(
-                table.lookup(other.as_bytes()),
-                routes.get(other).copied().unwrap_or(FALLBACK),
-                "{other}"
-            );
+            assert_eq!(table.lookup(other.as_bytes()), expected(other), "{other}");
         }
     }
     let batch = format!(
