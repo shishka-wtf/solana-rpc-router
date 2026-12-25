@@ -48,6 +48,20 @@ CONFIG_PATH=configs/router.yaml target/release/solana-rpc-router
 The code is Rust edition 2024 and was built with Rust 1.98.
 Logs are JSON lines on stdout. `RUST_LOG` sets the level.
 
+The same in a container:
+
+```bash
+docker build -t solana-rpc-router .
+```
+
+```bash
+docker run --network host -v "$PWD/configs/router.yaml:/etc/solana-rpc-router/config.yaml:ro" solana-rpc-router
+```
+
+The image holds the binary and no config. `CONFIG_PATH` in the image is `/etc/solana-rpc-router/config.yaml`, so mount a config there.
+With `--network host` the router has the `127.0.0.1` of the host, where the example config expects the backends.
+The process runs as a user without root rights, so the config file must be readable by everyone.
+
 ## Configuration
 
 One YAML file. `CONFIG_PATH` names it, the default is `configs/router.yaml`.
@@ -206,6 +220,12 @@ Build with the feature and add a `head` section to the config:
 
 ```bash
 cargo build --release --features solana-rpc-router/head
+```
+
+For the image the same feature goes into a build argument:
+
+```bash
+docker build --build-arg FEATURES=solana-rpc-router/head -t solana-rpc-router .
 ```
 
 ```yaml
